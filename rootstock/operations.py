@@ -954,9 +954,14 @@ def _run_download(
     setup_kwargs: dict,
     cache_root: Path | None = None,
     weights_capture_path: str | Path | None = None,
+    hf_refs_result_path: str | Path | None = None,
 ) -> tuple[bool, str | None]:
     """Run ``setup(checkpoint, "cpu", **setup_kwargs)`` to trigger the cache-aware
-    download path. Returns ``(ok, error)``."""
+    download path. Returns ``(ok, error)``.
+
+    The wrapper also keeps earlier fetches from the same Hugging Face repos
+    visible offline (see hf_cache_refs.py); with ``hf_refs_result_path`` it
+    writes what it re-linked there, for :func:`read_hf_refs_result`."""
     env_dir = root / "envs" / env_name
     if not (env_dir / "bin" / "python").exists():
         return False, f"environment not built at {env_dir}"
@@ -967,6 +972,14 @@ def _run_download(
             "result_path": str(weights_capture_path),
             "cache_root": str(cache_root if cache_root is not None else root),
         }
+    # The same two trees get_model_cache_env points libraries at:
+    # XDG_CACHE_HOME/HF_HOME and the redirected HOME (fairchem's
+    # ~/.cache/fairchem hub cache lives under the latter).
+    base = cache_root if cache_root is not None else root
+    hf_cache_refs: dict[str, object] = {"roots": [str(base / "cache"), str(base / "home")]}
+    if hf_refs_result_path is not None:
+        hf_cache_refs["result_path"] = str(hf_refs_result_path)
+    payload["hf_cache_refs"] = hf_cache_refs
 
     with spawn_in_env(
         root,
@@ -999,7 +1012,7 @@ _WEIGHTS_BYTE_FLOOR = 1 << 20
 
 
 @contextmanager
-def weights_capture_file() -> Iterator[Path]:
+def weights_capture_file(name: str = "weights.json") -> Iterator[Path]:
     """Yield a path for a capture subprocess to write its result to.
 
     A fresh private directory rather than mkstemp: the file must not exist
@@ -1007,7 +1020,7 @@ def weights_capture_file() -> Iterator[Path]:
     from "capture wrote garbage"."""
     tmp_dir = tempfile.mkdtemp(prefix="rootstock_weights_")
     try:
-        yield Path(tmp_dir) / "weights.json"
+        yield Path(tmp_dir) / name
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1032,6 +1045,44 @@ def read_weights_capture(path: str | Path) -> list[dict] | None:
         return files
     except (OSError, json.JSONDecodeError, KeyError, TypeError):
         return None
+
+
+def read_hf_refs_result(path: str | Path) -> list[dict]:
+    """The moved-ref records hf_cache_refs.finish() wrote, or ``[]`` when it
+    wrote none (no ref moved, setup() failed, or the helper itself failed)."""
+    try:
+        with open(path) as f:
+            moved = json.load(f)["moved"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        return []
+    return moved if isinstance(moved, list) else []
+
+
+def report_hf_refs_result(
+    records: list[dict], *, label: str = "", progress: Progress | None = None
+) -> None:
+    """Say which earlier Hugging Face files a download had to re-link.
+
+    Failures are the ones that matter: those files are no longer visible to
+    offline workers, and ``rootstock add <id> --force`` online for the
+    checkpoints that use them is the repair."""
+    for r in records:
+        try:
+            fixed = len(r["relinked"]) + len(r["refetched"]) + len(r["kept"])
+            head = f"  {label}: {r['repo_id']} {r['ref']} moved {r['old'][:10]} -> {r['new'][:10]}"
+            if fixed:
+                changed = len(r["refetched"])
+                note = f" ({changed} changed upstream and were re-downloaded)" if changed else ""
+                _say(progress, f"{head}; kept {fixed} earlier files visible offline{note}")
+            for failure in r["failed"]:
+                _say(
+                    progress,
+                    f"{head}; WARNING: {failure['path']} is no longer visible offline "
+                    f"({failure['error']}). Re-run `rootstock add <id> --force` "
+                    "online for the checkpoints that load it.",
+                )
+        except (KeyError, TypeError):
+            continue
 
 
 def apply_weights_record(
@@ -1193,6 +1244,14 @@ def fetch_checkpoint(
     — HF hub uses its own file locks, and distinct checkpoints touch distinct
     cache files — where verification must stay bounded by GPU memory.
 
+    Checkpoints from one Hugging Face repo do share one piece of cache
+    state: the repo's ``refs/main``, which offline workers resolve through.
+    A download that moves it would hide every file fetched under the
+    previous head, so the download wrapper re-links those files into the
+    new head's snapshot (hf_cache_refs.py) and this reports what it did.
+    Concurrent downloads from one repo each repair what they saw move; the
+    repair is idempotent.
+
     Records ``fetched_at``/``last_error`` in the manifest. ``refresh=False``
     skips the trailing full manifest refresh (+ push): a batch driver running
     many fetches refreshes once at the end instead of once per checkpoint.
@@ -1235,7 +1294,10 @@ def fetch_checkpoint(
     # ---- Download (runs outside the lock) -------------------------------
     if not already_fetched:
         _say(progress, f"Downloading {env_name}/{checkpoint} on CPU...")
-        with weights_capture_file() as capture_path:
+        with (
+            weights_capture_file() as capture_path,
+            weights_capture_file("hf_refs.json") as hf_refs_path,
+        ):
             ok, err = _run_download(
                 root,
                 env_name,
@@ -1243,8 +1305,14 @@ def fetch_checkpoint(
                 setup_kwargs,
                 cache_root=cache_root,
                 weights_capture_path=capture_path,
+                hf_refs_result_path=hf_refs_path,
             )
             weight_files = read_weights_capture(capture_path)
+            report_hf_refs_result(
+                read_hf_refs_result(hf_refs_path),
+                label=f"{env_name}/{checkpoint}",
+                progress=progress,
+            )
         with _manifest_transaction(root) as manifest:
             _, ckpt = _ensure_manifest_entry(manifest, root, env_name, checkpoint)
             if ok:

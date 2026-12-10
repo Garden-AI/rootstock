@@ -106,6 +106,14 @@ try:
 except ImportError:
     pass  # wrapper run without staged helper (e.g. tests); warming is optional
 try:
+    # Snapshot the HF hub caches' refs before setup() can move them, so the
+    # files earlier fetches linked stay visible to offline workers (see
+    # hf_cache_refs.py).
+    import hf_cache_refs
+    hf_cache_refs.begin(spec)
+except ImportError:
+    hf_cache_refs = None
+try:
     # Same weight capture as WORKER_WRAPPER (#177) — a fresh download's
     # setup() writes and then loads the weights, so its touched set is the
     # same working set a verify-time load produces.
@@ -127,6 +135,9 @@ if weights_capture is not None:
     setup = weights_capture.wrap_setup(setup, spec)
 
 setup(spec["checkpoint"], spec["device"], **spec["setup_kwargs"])
+
+if hf_cache_refs is not None:
+    hf_cache_refs.finish(spec)
 """
 
 
@@ -225,7 +236,7 @@ def spawn_in_env(
         # These helpers run inside the env's (different) Python, so they
         # travel as staged source next to the wrapper rather than being
         # imported from the client's installation.
-        for helper in ("prewarm.py", "weights_capture.py"):
+        for helper in ("prewarm.py", "weights_capture.py", "hf_cache_refs.py"):
             (Path(tmp_dir) / helper).write_text((Path(__file__).parent / helper).read_text())
         sidecar = Path(tmp_dir) / "spec.json"
         sidecar.write_text(json.dumps({**payload, "env_dir": str(env_dir)}))

@@ -149,7 +149,7 @@ def test_fetch_records_weight_files(fake_root, no_refresh, monkeypatch):
     whatever the wrapper wrote there into the manifest record."""
 
     def fake_download(
-        root, env_name, checkpoint, setup_kwargs, cache_root=None, weights_capture_path=None
+        root, env_name, checkpoint, setup_kwargs, cache_root=None, weights_capture_path=None, **_
     ):
         Path(weights_capture_path).write_text(json.dumps({"files": _FILES}))
         return True, None
