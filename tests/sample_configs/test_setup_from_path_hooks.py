@@ -29,6 +29,14 @@ _AMD = _SAMPLES / "amd_configs"
 
 _DUAL_VENDOR_ENVS = sorted(p.stem for p in _AMD.glob("*.py") if (_NVIDIA / p.name).exists())
 
+# Dual-vendor envs that knowingly ship without custom-checkpoint support.
+# pet: upet's UPETCalculator(checkpoint_path=) parses model/size/version out
+# of the filename, so an arbitrarily named fine-tune can't load through it;
+# custom PET weights need a different loader first.
+_NO_CUSTOM_WEIGHTS = frozenset({"pet"})
+
+_HOOKED_DUAL_VENDOR_ENVS = [env for env in _DUAL_VENDOR_ENVS if env not in _NO_CUSTOM_WEIGHTS]
+
 # Every config that declares the hook, in either vendor dir — all of them
 # must honor the signature contract, dual-vendor or not.
 _HOOK_DECLARING_CONFIGS = sorted(
@@ -58,11 +66,23 @@ def test_dual_vendor_set_is_nonempty():
 
 
 @pytest.mark.parametrize("vendor_dir", [_NVIDIA, _AMD], ids=["nvidia", "amd"])
-@pytest.mark.parametrize("env", _DUAL_VENDOR_ENVS)
+@pytest.mark.parametrize("env", _HOOKED_DUAL_VENDOR_ENVS)
 def test_dual_vendor_envs_declare_hook(env, vendor_dir):
     assert declares_setup_from_path(vendor_dir / f"{env}.py"), (
         f"{vendor_dir.name}/{env}.py must declare setup_from_path — every "
         f"dual-vendor env supports custom checkpoints"
+    )
+
+
+@pytest.mark.parametrize("vendor_dir", [_NVIDIA, _AMD], ids=["nvidia", "amd"])
+@pytest.mark.parametrize("env", sorted(_NO_CUSTOM_WEIGHTS))
+def test_exempt_envs_are_still_exempt(env, vendor_dir):
+    """An exemption must name a dual-vendor env that still lacks the hook in
+    both copies; drop it from _NO_CUSTOM_WEIGHTS once the hook lands."""
+    assert env in _DUAL_VENDOR_ENVS, f"{env} is no longer a dual-vendor env"
+    assert not declares_setup_from_path(vendor_dir / f"{env}.py"), (
+        f"{vendor_dir.name}/{env}.py now declares setup_from_path — remove "
+        f"{env!r} from _NO_CUSTOM_WEIGHTS"
     )
 
 
@@ -81,7 +101,7 @@ def test_hook_signature_contract(config):
     assert len(args.defaults) == len(args.args) - 1
 
 
-@pytest.mark.parametrize("env", _DUAL_VENDOR_ENVS)
+@pytest.mark.parametrize("env", _HOOKED_DUAL_VENDOR_ENVS)
 def test_hook_signature_matches_across_vendors(env):
     nvidia = _hook_args(_NVIDIA / f"{env}.py")
     amd = _hook_args(_AMD / f"{env}.py")

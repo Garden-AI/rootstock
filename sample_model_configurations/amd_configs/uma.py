@@ -1,29 +1,38 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     # 2.22 is the first release with uma-s-1p2p1 in the registry.
-#     "fairchem-core>=2.22",
+#     # 2.22 is the first release with uma-s-1p2p1 in the registry. 2.23 makes
+#     # nvalchemi-toolkit-ops (NVIDIA Warp/CUDA kernels) a hard dependency and
+#     # 2.24 adds cuda-python and nvidia-cutlass-dsl for its CUDA-only fast
+#     # inference path; 2.22 keeps nvalchemiops optional, so nothing CUDA-only
+#     # is installed and the pure-torch graph code runs on ROCm.
+#     "fairchem-core>=2.22,<2.23",
 #     "ase>=3.22",
-#     "torch>=2.4.0",
-#     # torch's ROCm wheels depend on this; it lives only on the ROCm
+#     # fairchem-core 2.22 pins torch~=2.13.0, which the ROCm 6.x indexes do
+#     # not carry (rocm6.4 stops at torch 2.9.1).
+#     "torch~=2.13.0",
+#     # torch's ROCm 7 wheels depend on this; it lives only on the ROCm
 #     # index, so it must be a direct dep for [tool.uv.sources] to route it.
-#     "pytorch-triton-rocm",
+#     # (The ROCm 6.x wheels named it pytorch-triton-rocm.)
+#     "triton-rocm",
 # ]
 #
 # [tool.uv.sources]
 # torch = { index = "pytorch-rocm" }
-# pytorch-triton-rocm = { index = "pytorch-rocm" }
+# triton-rocm = { index = "pytorch-rocm" }
 #
 # [[tool.uv.index]]
 # name = "pytorch-rocm"
-# url = "https://download.pytorch.org/whl/rocm6.4"
+# url = "https://download.pytorch.org/whl/rocm7.2"
 # explicit = true
 # ///
 """UMA env (ROCm) - Meta's UMA foundation model via FAIRChem on AMD GPUs.
 
 fairchem-core v2 is a plain PyPI install (no torch-geometric/pyg-find-links),
-so the only ROCm change is the torch wheel index. Requires HF_TOKEN for the
-gated facebook/UMA checkpoints.
+so the ROCm changes are the torch wheel index and the fairchem-core version
+cap above. The torch wheels come from the ROCm 7.2 index, which needs a GPU
+driver from the ROCm 7.x series. Requires HF_TOKEN for the gated facebook/UMA
+checkpoints.
 
 UMA is multi-task: setup() requires an explicit `task`
 (setup_kwargs={"task": ...} / --kwarg task=...) and errors without one.
