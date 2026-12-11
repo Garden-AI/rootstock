@@ -20,16 +20,15 @@ from ase import Atoms
 
 from rootstock.environment import parse_verify_kwargs
 
-_CONFIG = (
-    Path(__file__).parent.parent.parent
-    / "sample_model_configurations"
-    / "nvidia_configs"
-    / "deepmd.py"
-)
+_SAMPLES = Path(__file__).parent.parent.parent / "sample_model_configurations"
+# The ROCm copy shares this contract; with torch reporting a CUDA build (as
+# stubbed here) its ROCm adjustments are skipped. test_deepmd_rocm.py covers them.
+_CONFIGS = [_SAMPLES / "nvidia_configs" / "deepmd.py", _SAMPLES / "amd_configs" / "deepmd.py"]
+_IDS = ["nvidia", "amd"]
 
 
-def _load_env_module():
-    spec = importlib.util.spec_from_file_location("deepmd_env", _CONFIG)
+def _load_env_module(config: Path):
+    spec = importlib.util.spec_from_file_location(f"deepmd_env_{config.parent.name}", config)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -47,10 +46,10 @@ class _FakeDeepPot:
         return self._chg_spin_ebd
 
 
-@pytest.fixture
-def stubbed_deepmd(monkeypatch):
+@pytest.fixture(params=_CONFIGS, ids=_IDS)
+def stubbed_deepmd(request, monkeypatch):
     """Stub deepmd in sys.modules; capture what setup() passes to each piece."""
-    captured: dict = {"model_traits": (0, False)}
+    captured: dict = {"model_traits": (0, False), "config": request.param}
 
     class DP:
         def __init__(self, model, head=None, **kwargs):
@@ -65,6 +64,8 @@ def stubbed_deepmd(monkeypatch):
         captured["resolve"] = {"name": name, "cache_dir": cache_dir}
         return Path(cache_dir) / f"{name}.pt"
 
+    torch = types.ModuleType("torch")
+    torch.version = types.SimpleNamespace(hip=None, cuda="12.8")
     deepmd = types.ModuleType("deepmd")
     calculator = types.ModuleType("deepmd.calculator")
     calculator.DP = DP
@@ -72,6 +73,7 @@ def stubbed_deepmd(monkeypatch):
     download = types.ModuleType("deepmd.pretrained.download")
     download.resolve_model_path = resolve_model_path
     for name, module in {
+        "torch": torch,
         "deepmd": deepmd,
         "deepmd.calculator": calculator,
         "deepmd.pretrained": pretrained,
@@ -111,7 +113,7 @@ def stubbed_deepmd(monkeypatch):
 
 
 def test_setup_resolves_registry_name_into_shared_cache(stubbed_deepmd):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup("dpa-3.2-5m", device="cuda", head="OMat24")
 
     assert stubbed_deepmd["resolve"] == {
@@ -125,27 +127,28 @@ def test_setup_resolves_registry_name_into_shared_cache(stubbed_deepmd):
 
 
 def test_multitask_checkpoint_requires_head(stubbed_deepmd):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     with pytest.raises(ValueError, match="OMat24"):
         module.setup("dpa-3.2-5m", device="cuda")
     assert "resolve" not in stubbed_deepmd, "must fail before touching the cache"
 
 
 def test_single_task_checkpoint_takes_no_head(stubbed_deepmd):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup("dpa3-omol-large", device="cuda")
     assert stubbed_deepmd["calculator"]["head"] is None
 
 
 def test_extra_kwargs_reach_the_calculator(stubbed_deepmd):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup("dpa4-mini-omat24", device="cuda", nlist_backend="ase")
     assert stubbed_deepmd["calculator"]["nlist_backend"] == "ase"
 
 
-def test_every_multitask_id_has_a_verify_head():
-    module = _load_env_module()
-    verify = parse_verify_kwargs(_CONFIG)
+@pytest.mark.parametrize("config", _CONFIGS, ids=_IDS)
+def test_every_multitask_id_has_a_verify_head(config):
+    module = _load_env_module(config)
+    verify = parse_verify_kwargs(config)
     for ckpt, heads in module.HEADS.items():
         assert ckpt in module.CHECKPOINTS
         head = verify[ckpt]["head"]
@@ -159,7 +162,7 @@ def test_every_multitask_id_has_a_verify_head():
 
 
 def test_indexed_cuda_device_sets_local_rank(stubbed_deepmd, monkeypatch):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup("dpa3-omol-large", device="cuda:2")
     import os
 
@@ -168,7 +171,7 @@ def test_indexed_cuda_device_sets_local_rank(stubbed_deepmd, monkeypatch):
 
 
 def test_cpu_device_sets_deepmd_device_env(stubbed_deepmd):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup("dpa3-omol-large", device="cpu")
     import os
 
@@ -181,7 +184,7 @@ def test_cpu_device_sets_deepmd_device_env(stubbed_deepmd):
 def test_bundled_libfabric_is_preloaded_globally_before_deepmd(stubbed_deepmd):
     import ctypes
 
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup("dpa3-omol-large", device="cpu")
     assert stubbed_deepmd["cdll"] == [
         ("/shared/root/envs/deepmd/lib/mpich/libfabric.so.1", ctypes.RTLD_GLOBAL)
@@ -191,7 +194,7 @@ def test_bundled_libfabric_is_preloaded_globally_before_deepmd(stubbed_deepmd):
 def test_libfabric_preload_is_skipped_when_mpich_ships_none(stubbed_deepmd, monkeypatch):
     stubbed_deepmd["mpich_files"] = []
     monkeypatch.setattr("sys.prefix", "/nonexistent/prefix")
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup_from_path("/scratch/me/ft.pt", device="cpu")
     assert stubbed_deepmd["cdll"] == []
     assert stubbed_deepmd["calculator"]["model"] == "/scratch/me/ft.pt"
@@ -201,7 +204,7 @@ def test_libfabric_preload_is_skipped_when_mpich_ships_none(stubbed_deepmd, monk
 
 
 def test_setup_from_path_loads_the_file_directly(stubbed_deepmd):
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     module.setup_from_path("/scratch/me/ft.pt", device="cpu", head="MyHead")
     assert "resolve" not in stubbed_deepmd
     assert stubbed_deepmd["calculator"] == {"model": "/scratch/me/ft.pt", "head": "MyHead"}
@@ -219,7 +222,7 @@ def _water():
 
 def test_charge_spin_become_fparam_for_fparam_models(stubbed_deepmd):
     stubbed_deepmd["model_traits"] = (2, False)
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     calc = module.setup("dpa3-omol-large", device="cpu")
     atoms = _water()
     calc.calculate(atoms)
@@ -231,7 +234,7 @@ def test_charge_spin_become_fparam_for_fparam_models(stubbed_deepmd):
 
 def test_charge_spin_become_charge_spin_for_embedding_models(stubbed_deepmd):
     stubbed_deepmd["model_traits"] = (0, True)
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     calc = module.setup("dpa-3.3-1m", device="cpu", head="OMat24")
     calc.calculate(_water())
 
@@ -241,7 +244,7 @@ def test_charge_spin_become_charge_spin_for_embedding_models(stubbed_deepmd):
 
 def test_explicit_fparam_wins_over_charge_spin(stubbed_deepmd):
     stubbed_deepmd["model_traits"] = (2, False)
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     calc = module.setup("dpa3-omol-large", device="cpu")
     atoms = _water()
     atoms.info["fparam"] = [0.0, 1.0]
@@ -251,7 +254,7 @@ def test_explicit_fparam_wins_over_charge_spin(stubbed_deepmd):
 
 def test_models_without_charge_spin_inputs_are_left_alone(stubbed_deepmd):
     stubbed_deepmd["model_traits"] = (0, False)
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     calc = module.setup("dpa4-mini-omat24", device="cpu")
     calc.calculate(_water())
     assert "fparam" not in stubbed_deepmd["calc_info"]
@@ -260,7 +263,17 @@ def test_models_without_charge_spin_inputs_are_left_alone(stubbed_deepmd):
 
 def test_atoms_without_charge_spin_pass_through_untouched(stubbed_deepmd):
     stubbed_deepmd["model_traits"] = (2, True)
-    module = _load_env_module()
+    module = _load_env_module(stubbed_deepmd["config"])
     calc = module.setup("dpa3-omol-large", device="cpu")
     calc.calculate(Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]))
     assert stubbed_deepmd["calc_info"] == {}
+
+
+# ---------- vendor parity ---------------------------------------------------------
+
+
+def test_vendor_copies_host_the_same_checkpoints():
+    nvidia, amd = (_load_env_module(config) for config in _CONFIGS)
+    assert amd.CHECKPOINTS == nvidia.CHECKPOINTS
+    assert amd.HEADS == nvidia.HEADS
+    assert parse_verify_kwargs(_CONFIGS[1]) == parse_verify_kwargs(_CONFIGS[0])
