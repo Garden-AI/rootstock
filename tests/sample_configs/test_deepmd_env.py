@@ -58,7 +58,14 @@ def stubbed_deepmd(request, monkeypatch):
             self.results = {}
 
         def calculate(self, atoms=None, properties=None, system_changes=None):
-            captured["calc_info"] = dict(atoms.info)
+            # deepmd 3.2.1 reads these keys from atoms.info and calls .reshape
+            # on them (charge_spin unconverted), so a list fails here as it
+            # does in deepmd.
+            info = dict(atoms.info)
+            for key, width in (("fparam", self.dp.get_dim_fparam()), ("charge_spin", 2)):
+                if key in info:
+                    info[key] = info[key].reshape(1, width).tolist()
+            captured["calc_info"] = info
 
     def resolve_model_path(name, *, cache_dir=None):
         captured["resolve"] = {"name": name, "cache_dir": cache_dir}
@@ -227,7 +234,7 @@ def test_charge_spin_become_fparam_for_fparam_models(stubbed_deepmd):
     atoms = _water()
     calc.calculate(atoms)
 
-    assert stubbed_deepmd["calc_info"]["fparam"] == [1.0, 2.0]
+    assert stubbed_deepmd["calc_info"]["fparam"] == [[1.0, 2.0]]
     assert "charge_spin" not in stubbed_deepmd["calc_info"]
     assert "fparam" not in atoms.info, "the caller's atoms must not be mutated"
 
@@ -238,7 +245,7 @@ def test_charge_spin_become_charge_spin_for_embedding_models(stubbed_deepmd):
     calc = module.setup("dpa-3.3-1m", device="cpu", head="OMat24")
     calc.calculate(_water())
 
-    assert stubbed_deepmd["calc_info"]["charge_spin"] == [1.0, 2.0]
+    assert stubbed_deepmd["calc_info"]["charge_spin"] == [[1.0, 2.0]]
     assert "fparam" not in stubbed_deepmd["calc_info"]
 
 
@@ -249,7 +256,33 @@ def test_explicit_fparam_wins_over_charge_spin(stubbed_deepmd):
     atoms = _water()
     atoms.info["fparam"] = [0.0, 1.0]
     calc.calculate(atoms)
-    assert stubbed_deepmd["calc_info"]["fparam"] == [0.0, 1.0]
+    assert stubbed_deepmd["calc_info"]["fparam"] == [[0.0, 1.0]]
+
+
+def test_models_with_both_inputs_get_charge_spin_in_both(stubbed_deepmd):
+    """DPA3-Omol-Large and DPA-3.3-1M declare two frame parameters and the
+    charge/spin embedding; deepmd needs arrays for both."""
+    stubbed_deepmd["model_traits"] = (2, True)
+    module = _load_env_module(stubbed_deepmd["config"])
+    calc = module.setup("dpa3-omol-large", device="cpu")
+    calc.calculate(_water())
+
+    assert stubbed_deepmd["calc_info"]["fparam"] == [[1.0, 2.0]]
+    assert stubbed_deepmd["calc_info"]["charge_spin"] == [[1.0, 2.0]]
+
+
+def test_forwarded_charge_spin_list_is_converted(stubbed_deepmd):
+    """atoms.info crosses to the worker as JSON, so a caller's charge_spin
+    array arrives as a list."""
+    stubbed_deepmd["model_traits"] = (0, True)
+    module = _load_env_module(stubbed_deepmd["config"])
+    calc = module.setup("dpa-3.3-1m", device="cpu", head="OMol25")
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    atoms.info["charge_spin"] = [0, 3]
+    calc.calculate(atoms)
+
+    assert stubbed_deepmd["calc_info"]["charge_spin"] == [[0.0, 3.0]]
+    assert atoms.info["charge_spin"] == [0, 3], "the caller's atoms must not be mutated"
 
 
 def test_models_without_charge_spin_inputs_are_left_alone(stubbed_deepmd):

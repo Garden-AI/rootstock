@@ -41,7 +41,7 @@ fitting head per training dataset and require ``head=`` selecting one —
 are listed in HEADS; pick the dataset closest to your system and check it
 covers your elements. Single-task checkpoints take no head.
 
-Charge and spin: checkpoints trained with frame-level charge/spin inputs
+Charge and spin: checkpoints trained with charge/spin inputs
 (DPA3-Omol-Large, DPA-3.2-5M, DPA-3.3-1M) read them from
 ``atoms.info["charge"]`` and ``atoms.info["spin"]`` (spin = multiplicity
 2S+1), the convention the other OMol-trained envs use. Without them the
@@ -327,9 +327,9 @@ def _calculator_class():
     class RootstockDP(DP):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            # Two ways a DPA model can take charge/spin: as the two frame
-            # parameters (DPA3-Omol-Large, DPA-3.2-5M) or through a dedicated
-            # charge/spin embedding (DPA-3.3-1M, DPA4-OMol).
+            # A DPA model takes charge/spin as its two frame parameters
+            # (DPA-3.2-5M), through a dedicated charge/spin embedding, or both
+            # (DPA3-Omol-Large, DPA-3.3-1M); each declared input gets them.
             self._charge_spin_as_fparam = self.dp.get_dim_fparam() == 2
             self._charge_spin_embedded = self.dp.has_chg_spin_ebd()
 
@@ -339,16 +339,22 @@ def _calculator_class():
             properties=("energy", "forces", "virial"),
             system_changes=all_changes,
         ):
-            if atoms is not None and ("charge" in atoms.info or "spin" in atoms.info):
+            keys = ("charge", "spin", "fparam", "charge_spin")
+            if atoms is not None and any(key in atoms.info for key in keys):
+                import numpy as np
+
                 atoms = atoms.copy()
-                charge_spin = [
-                    float(atoms.info.get("charge", 0)),
-                    float(atoms.info.get("spin", 1)),
-                ]
+                info = atoms.info
+                charge_spin = [float(info.get("charge", 0)), float(info.get("spin", 1))]
                 if self._charge_spin_as_fparam:
-                    atoms.info.setdefault("fparam", charge_spin)
+                    info.setdefault("fparam", charge_spin)
                 if self._charge_spin_embedded:
-                    atoms.info.setdefault("charge_spin", charge_spin)
+                    info.setdefault("charge_spin", charge_spin)
+                # deepmd calls .reshape on charge_spin as given, and atoms.info
+                # values forwarded from the client arrive as plain lists.
+                for key in ("fparam", "charge_spin"):
+                    if key in info:
+                        info[key] = np.asarray(info[key], dtype=float)
             super().calculate(atoms, list(properties), system_changes)
 
     return RootstockDP
