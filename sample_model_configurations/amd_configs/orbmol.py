@@ -32,12 +32,20 @@ Warp/CUDA kernels — pure-python wheel, so it *installs* fine here):
 
 - Neighbor lists: the 0.7 default edge_method is knn_alchemi (Warp/CUDA);
   torch ROCm reports device.type == "cuda", so the default would try to
-  launch CUDA kernels on an MI250X. We pin edge_method="knn_scipy" (CPU
-  KDTree, pure scipy/torch after that) — override via setup kwarg if a
+  launch CUDA kernels on an AMD GPU. knn_scipy is rejected upstream off-CPU,
+  so the default here is edge_method="knn_brute_force" (pure torch
+  cdist/topk on the device; O(N^2) in the number of atoms, fine for
+  molecules, slow for large systems). Override via setup kwarg if a
   ROCm-capable path appears.
+- torch.compile defaults off (compile=False): the triton-ROCm inductor path
+  is not validated on these GPUs; pass compile=True to opt in.
 - orbmol-v2 electrostatics: non-periodic systems use a pure-torch direct
-  Coulomb sum (fine on ROCm). Periodic systems go through nvalchemiops
-  Particle Mesh Ewald — expect failure on Frontier. Molecules only.
+  Coulomb sum, which runs on AMD GPUs. Fully periodic systems use Particle
+  Mesh Ewald from nvalchemi-toolkit-ops, which has only NVIDIA (Warp/CUDA)
+  kernels, so on ROCm orbmol-v2 (and custom weights with its architecture)
+  is molecules-only: a periodic structure raises a RuntimeError saying so.
+  orbmol-v1-conservative has no electrostatics module and handles periodic
+  systems.
 
 Charge/spin: these are OMol-style conditioned models — ORBCalculator raises if
 atoms.info lacks "charge"/"spin" (spin = multiplicity). Set them per structure
@@ -89,26 +97,48 @@ def _fetch(url: str, dest: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+_PERIODIC_PME_UNSUPPORTED = (
+    "orbmol-v2 cannot evaluate fully periodic systems on AMD GPUs: its "
+    "long-range electrostatics use Particle Mesh Ewald from "
+    "nvalchemi-toolkit-ops, which has only NVIDIA (Warp/CUDA) kernels. Use a "
+    "non-periodic structure (pbc=False), orbmol-v1-conservative, or an NVIDIA "
+    "cluster."
+)
+
+
 def _make_calculator(orbff, atoms_adapter, device, edge_method=None, **kwargs):
+    import torch
     from ase.calculators.calculator import all_changes
     from orb_models.forcefield.inference.calculator import ORBCalculator
 
+    # Only architectures with a CoulombModule (orbmol-v2) take the PME path.
+    periodic_unsupported = (
+        torch.version.hip is not None and getattr(orbff, "coulomb_module", None) is not None
+    )
+
     class OrbMolCalculator(ORBCalculator):
-        """ORBCalculator that defaults missing charge/spin to neutral singlet."""
+        """ORBCalculator that defaults missing charge/spin to neutral singlet.
+
+        On ROCm it also refuses fully periodic structures for models with a
+        CoulombModule, which would otherwise fail deep inside Warp with an
+        IndexError.
+        """
 
         def calculate(self, atoms=None, properties=None, system_changes=all_changes):
             if atoms is not None:
+                if periodic_unsupported and atoms.pbc.all():
+                    raise RuntimeError(_PERIODIC_PME_UNSUPPORTED)
                 atoms.info.setdefault("charge", 0)
                 atoms.info.setdefault("spin", 1)
             super().calculate(atoms, properties, system_changes)
 
-    # None = vendor default: here that's the knn_scipy pin (the library
-    # default knn_alchemi launches Warp/CUDA kernels — see module docstring);
-    # the CUDA variant resolves None to the library default instead. Named in
-    # the setup hooks (not just **kwargs) so the signature can't drift
-    # between vendor copies.
+    # None = vendor default: here that's knn_brute_force (the library default
+    # knn_alchemi launches Warp/CUDA kernels and knn_scipy is CPU-only — see
+    # module docstring); the CUDA variant resolves None to the library default
+    # instead. Named in the setup hooks (not just **kwargs) so the signature
+    # can't drift between vendor copies.
     if edge_method is None:
-        edge_method = "knn_scipy"
+        edge_method = "knn_brute_force"
     return OrbMolCalculator(orbff, atoms_adapter, device=device, edge_method=edge_method, **kwargs)
 
 
@@ -143,7 +173,8 @@ def setup(
         weights_path=str(weights),
         device=torch.device(device),
         precision=precision,
-        compile=compile,
+        # None = vendor default: off on ROCm (see module docstring).
+        compile=bool(compile),
     )
     return _make_calculator(orbff, atoms_adapter, torch.device(device), edge_method, **kwargs)
 
@@ -178,6 +209,18 @@ def setup_from_path(
         weights_path=path,
         device=torch.device(device),
         precision=precision,
-        compile=compile,
+        # None = vendor default: off on ROCm (see module docstring).
+        compile=bool(compile),
     )
     return _make_calculator(orbff, atoms_adapter, torch.device(device), edge_method, **kwargs)
+
+
+# The smoke-test's weights= leg borrows the first fetched family checkpoint
+# (CHECKPOINTS order -> orbmol-v1-conservative) and reloads its weights through
+# setup_from_path, whose default arch is orbmol-v2. The v2 energy head has 257
+# input columns (CoulombModule adds one) against v1's 256, so the default arch
+# fails with a state_dict size mismatch. Name the matching architecture for the
+# leg; your own weights still take arch= per call.
+VERIFY_KWARGS = {
+    "orbmol:custom": {"arch": "orbmol-v1-conservative"},
+}

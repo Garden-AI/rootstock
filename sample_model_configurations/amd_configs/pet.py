@@ -35,7 +35,9 @@ molecules, metal complexes and electrolytes.
 Charge and spin: the pet-omol models condition on the total charge and spin
 multiplicity, read from ``atoms.info["charge"]`` and ``atoms.info["spin"]``
 (spin = multiplicity 2S+1; ``atoms.info["spin_multiplicity"]`` takes
-precedence). Without them a neutral singlet is assumed.
+precedence). When they are missing the model silently assumes a neutral
+singlet, which is wrong for ions and radicals: set both on every structure
+that is not a neutral singlet.
 
 ROCm: upet and metatomic-ase install pure-Python wheels for two neighbor-list
 backends that only have NVIDIA GPU code paths: nvalchemi-toolkit-ops (Warp
@@ -43,7 +45,13 @@ CUDA kernels) and vesin's GPU search (kernels compiled at runtime with
 NVRTC). ROCm torch reports AMD GPUs as device type "cuda", so both would be
 selected and fail on an AMD GPU. setup() disables the nvalchemi path and runs
 vesin's search on the CPU, moving each system back to the GPU afterwards. The
-model itself runs on the GPU.
+model itself, including the forces, runs on the GPU.
+
+Performance on AMD GPUs: every evaluation copies the structure to the CPU for
+the neighbor search and copies the neighbor list back. The cost is negligible
+for molecules and small cells but grows with the number of atoms, so large
+systems (tens of thousands of atoms and up) take longer per step than on an
+NVIDIA GPU, where the search stays on the device.
 """
 
 CHECKPOINTS = {
