@@ -5,7 +5,8 @@ fixes its PyTorch device at first import from the environment; the env file
 routes both through Rootstock's conventions — weights into the shared cache
 via XDG_CACHE_HOME, the device from the ``device`` argument, an explicit
 ``head`` for multitask checkpoints, and charge/spin read from the
-``atoms.info`` keys the other OMol-trained envs use.
+``atoms.info`` keys the other OMol-trained envs use. Checkpoints the
+installed deepmd-kit's registry lacks are added to it by the env file.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ _SAMPLES = Path(__file__).parent.parent.parent / "sample_model_configurations"
 # stubbed here) its ROCm adjustments are skipped. test_deepmd_rocm.py covers them.
 _CONFIGS = [_SAMPLES / "nvidia_configs" / "deepmd.py", _SAMPLES / "amd_configs" / "deepmd.py"]
 _IDS = ["nvidia", "amd"]
+_DPA4_SIZES = ("Nano", "Mini", "Neo", "Air", "Plus")
 
 
 def _load_env_module(config: Path):
@@ -67,9 +69,25 @@ def stubbed_deepmd(request, monkeypatch):
                     info[key] = info[key].reshape(1, width).tolist()
             captured["calc_info"] = info
 
+    # deepmd 3.2.1's registry, as far as these tests read it: resolving a
+    # name it does not list is an error, as in deepmd.
+    captured["registry"] = {
+        name: {"urls": [], "filename": f"{name}.pt", "sha256": "0" * 64}
+        for name in (
+            "DPA-3.3-1M",
+            "DPA-3.2-5M",
+            "DPA-3.1-3M",
+            "DPA-2.4-7M",
+            "DPA3-Omol-Large",
+            *(f"DPA4-{size}-OMat24-v20260805" for size in _DPA4_SIZES),
+        )
+    }
+
     def resolve_model_path(name, *, cache_dir=None):
+        if name not in captured["registry"]:
+            raise ValueError(f"Unknown model: {name}")
         captured["resolve"] = {"name": name, "cache_dir": cache_dir}
-        return Path(cache_dir) / f"{name}.pt"
+        return Path(cache_dir) / captured["registry"][name]["filename"]
 
     torch = types.ModuleType("torch")
     torch.version = types.SimpleNamespace(hip=None, cuda="12.8")
@@ -79,12 +97,15 @@ def stubbed_deepmd(request, monkeypatch):
     pretrained = types.ModuleType("deepmd.pretrained")
     download = types.ModuleType("deepmd.pretrained.download")
     download.resolve_model_path = resolve_model_path
+    registry = types.ModuleType("deepmd.pretrained.registry")
+    registry.MODEL_REGISTRY = captured["registry"]
     for name, module in {
         "torch": torch,
         "deepmd": deepmd,
         "deepmd.calculator": calculator,
         "deepmd.pretrained": pretrained,
         "deepmd.pretrained.download": download,
+        "deepmd.pretrained.registry": registry,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
 
@@ -163,6 +184,53 @@ def test_every_multitask_id_has_a_verify_head(config):
     for ckpt in module.CHECKPOINTS:
         if ckpt not in module.HEADS and ckpt != "dpa:custom":
             assert ckpt not in verify, f"{ckpt} is single-task and needs no verify head"
+
+
+# ---------- checkpoints outside deepmd's registry --------------------------------
+
+
+def test_omol25_checkpoint_is_registered_then_resolved(stubbed_deepmd):
+    module = _load_env_module(stubbed_deepmd["config"])
+    module.setup("dpa4-air-omol25", device="cuda")
+
+    name = "DPA4-Air-OMol25-100M-v20260820"
+    assert stubbed_deepmd["registry"][name] == {
+        "urls": [
+            "https://huggingface.co/deepmodelingcommunity/DPA4-OMol/resolve/main/"
+            "DPA4-Air-OMol25-100M-v20260820.pt?download=true"
+        ],
+        "filename": "DPA4-Air-OMol25-100M-v20260820.pt",
+        "sha256": "7967e59eb0e9454f595a2116bec5daf6672b420c08c9d4d88a665ee363b9a1b6",
+    }
+    assert stubbed_deepmd["resolve"]["name"] == name
+    assert stubbed_deepmd["calculator"] == {
+        "model": f"/shared/root/cache/deepmd/pretrained/models/{name}.pt",
+        "head": None,
+    }
+
+
+def test_a_name_deepmd_already_lists_keeps_its_entry(stubbed_deepmd):
+    """A later deepmd-kit that ships these names brings its own sources."""
+    upstream = {"urls": ["https://mirror"], "filename": "upstream.pt", "sha256": "1" * 64}
+    stubbed_deepmd["registry"]["DPA4-Air-OMol25-100M-v20260820"] = upstream
+    module = _load_env_module(stubbed_deepmd["config"])
+    module.setup("dpa4-air-omol25", device="cuda")
+
+    assert stubbed_deepmd["registry"]["DPA4-Air-OMol25-100M-v20260820"] is upstream
+    assert stubbed_deepmd["calculator"]["model"].endswith("/upstream.pt")
+
+
+@pytest.mark.parametrize("config", _CONFIGS, ids=_IDS)
+def test_every_upstream_name_resolves(config, stubbed_deepmd):
+    """Each shipped id maps to a name deepmd lists or one the env adds."""
+    module = _load_env_module(config)
+    known = set(stubbed_deepmd["registry"]) | set(module.HF_CHECKPOINTS)
+    shipped = {name for name in module.CHECKPOINTS.values() if name is not None}
+    assert shipped <= known
+    assert set(module.HF_CHECKPOINTS) <= shipped, "an added name no id uses"
+    for repo, sha256 in module.HF_CHECKPOINTS.values():
+        assert repo and "/" not in repo
+        assert len(sha256) == 64 and set(sha256) <= set("0123456789abcdef")
 
 
 # ---------- device selection ----------------------------------------------------
@@ -309,4 +377,5 @@ def test_vendor_copies_host_the_same_checkpoints():
     nvidia, amd = (_load_env_module(config) for config in _CONFIGS)
     assert amd.CHECKPOINTS == nvidia.CHECKPOINTS
     assert amd.HEADS == nvidia.HEADS
+    assert amd.HF_CHECKPOINTS == nvidia.HF_CHECKPOINTS
     assert parse_verify_kwargs(_CONFIGS[1]) == parse_verify_kwargs(_CONFIGS[0])

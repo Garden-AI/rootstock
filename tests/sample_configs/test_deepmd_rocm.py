@@ -102,6 +102,8 @@ def stubbed(monkeypatch, tmp_path):
     calculator.DP = DP
     download = types.ModuleType("deepmd.pretrained.download")
     download.resolve_model_path = lambda name, *, cache_dir=None: Path(cache_dir) / f"{name}.pt"
+    registry = types.ModuleType("deepmd.pretrained.registry")
+    registry.MODEL_REGISTRY = {}
 
     deepmd = types.ModuleType("deepmd")
     pt_expt = types.ModuleType("deepmd.pt_expt")
@@ -119,6 +121,7 @@ def stubbed(monkeypatch, tmp_path):
         "deepmd.calculator": calculator,
         "deepmd.pretrained": types.ModuleType("deepmd.pretrained"),
         "deepmd.pretrained.download": download,
+        "deepmd.pretrained.registry": registry,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
 

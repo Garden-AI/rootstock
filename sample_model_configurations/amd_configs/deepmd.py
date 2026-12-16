@@ -34,6 +34,11 @@ knows (the same ones ``dp pretrained download`` accepts). Weights are fetched
 from Hugging Face with sha256 verification into the shared model cache and
 loaded from that local file, so serving needs no network.
 
+The DPA4 OMol25 checkpoints are published in the same Hugging Face
+organization but are not in the registry of deepmd-kit 3.2. setup() adds
+them to it (see HF_CHECKPOINTS), named after their files as the registry's
+own DPA4 entries are, so they download and verify the same way.
+
 Multitask checkpoints (the OpenLAM DPA-2.4 / DPA-3.x models) carry one
 fitting head per training dataset and require ``head=`` selecting one —
 ``setup_kwargs={"head": "OMat24"}`` on RootstockCalculator, or
@@ -42,11 +47,12 @@ are listed in HEADS; pick the dataset closest to your system and check it
 covers your elements. Single-task checkpoints take no head.
 
 Charge and spin: checkpoints trained with charge/spin inputs
-(DPA3-Omol-Large, DPA-3.2-5M, DPA-3.3-1M) read them from
-``atoms.info["charge"]`` and ``atoms.info["spin"]`` (spin = multiplicity
-2S+1), the convention the other OMol-trained envs use. Without them the
-model's trained-in default (neutral singlet) applies. deepmd's native
-``fparam`` / ``charge_spin`` info keys still work and take precedence.
+(DPA3-Omol-Large, DPA-3.2-5M, DPA-3.3-1M, the DPA4 OMol25 models) read
+them from ``atoms.info["charge"]`` and ``atoms.info["spin"]`` (spin =
+multiplicity 2S+1), the convention the other OMol-trained envs use.
+Without them the model's trained-in default (neutral singlet) applies.
+deepmd's native ``fparam`` / ``charge_spin`` info keys still work and take
+precedence.
 
 Device: deepmd's PyTorch backend fixes its device at first import from the
 environment (``DEVICE=cpu`` for CPU, otherwise ``cuda:{LOCAL_RANK}``), so
@@ -107,6 +113,13 @@ CHECKPOINTS = {
     "dpa4-neo-omat24": "DPA4-Neo-OMat24-v20260805",
     "dpa4-air-omat24": "DPA4-Air-OMat24-v20260805",
     "dpa4-plus-omat24": "DPA4-Plus-OMat24-v20260805",
+    # Molecular models trained on the OMol25 100M split; they take charge
+    # and spin (see the module docstring).
+    "dpa4-nano-omol25": "DPA4-Nano-OMol25-100M-v20260820",
+    "dpa4-mini-omol25": "DPA4-Mini-OMol25-100M-v20260820",
+    "dpa4-neo-omol25": "DPA4-Neo-OMol25-100M-v20260820",
+    "dpa4-air-omol25": "DPA4-Air-OMol25-100M-v20260820",
+    "dpa4-plus-omol25": "DPA4-Plus-OMol25-100M-v20260820",
     # Multitask OpenLAM checkpoints: head= required (see HEADS).
     "dpa-3.3-1m": "DPA-3.3-1M",
     "dpa-3.2-5m": "DPA-3.2-5M",
@@ -195,6 +208,46 @@ VERIFY_KWARGS = {
     "dpa-2.4-7m": {"head": "Omat24"},
     "dpa:custom": {"head": "OMat24"},
 }
+
+# Checkpoints deepmd-kit's registry does not list: upstream name ->
+# (Hugging Face repository under deepmodelingcommunity, sha256 of the .pt).
+HF_CHECKPOINTS = {
+    "DPA4-Nano-OMol25-100M-v20260820": (
+        "DPA4-OMol",
+        "cf47f6e407f2c7e57408d72bc7c23f8940c9016fcd744e9dbf2c07783fff84c0",
+    ),
+    "DPA4-Mini-OMol25-100M-v20260820": (
+        "DPA4-OMol",
+        "ae8c2574df58b527f84b5eac4631bd2f5722d99dc62c2b826bea365b02df033c",
+    ),
+    "DPA4-Neo-OMol25-100M-v20260820": (
+        "DPA4-OMol",
+        "cea42bb756ff4397005a4fe5b001069f016ed5440661a0e0fb281b2362419fb4",
+    ),
+    "DPA4-Air-OMol25-100M-v20260820": (
+        "DPA4-OMol",
+        "7967e59eb0e9454f595a2116bec5daf6672b420c08c9d4d88a665ee363b9a1b6",
+    ),
+    "DPA4-Plus-OMol25-100M-v20260820": (
+        "DPA4-OMol",
+        "79167a61dedefb6d0c242377369856e45acfb4ee76a9268ce74d1baae88bb67a",
+    ),
+}
+
+
+def _register_hf_checkpoints() -> None:
+    """Add HF_CHECKPOINTS to deepmd's pretrained-model registry.
+
+    A name the installed deepmd-kit already lists keeps deepmd's own entry.
+    """
+    from deepmd.pretrained.registry import MODEL_REGISTRY
+
+    for name, (repo, sha256) in HF_CHECKPOINTS.items():
+        url = (
+            f"https://huggingface.co/deepmodelingcommunity/{repo}"
+            f"/resolve/main/{name}.pt?download=true"
+        )
+        MODEL_REGISTRY.setdefault(name, {"urls": [url], "filename": f"{name}.pt", "sha256": sha256})
 
 
 def _cache_dir() -> Path:
@@ -328,8 +381,9 @@ def _calculator_class():
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             # A DPA model takes charge/spin as its two frame parameters
-            # (DPA-3.2-5M), through a dedicated charge/spin embedding, or both
-            # (DPA3-Omol-Large, DPA-3.3-1M); each declared input gets them.
+            # (DPA-3.2-5M), through a dedicated charge/spin embedding (DPA4
+            # OMol25), or both (DPA3-Omol-Large, DPA-3.3-1M); each declared
+            # input gets them.
             self._charge_spin_as_fparam = self.dp.get_dim_fparam() == 2
             self._charge_spin_embedded = self.dp.has_chg_spin_ebd()
 
@@ -384,6 +438,7 @@ def setup(checkpoint: str, device: str = "cuda", head: str | None = None, **kwar
 
     from deepmd.pretrained.download import resolve_model_path
 
+    _register_hf_checkpoints()
     # Resolves the registry name to a sha256-verified local file, downloading
     # only when it is missing from the cache (at `rootstock add` time).
     weights = resolve_model_path(CHECKPOINTS[checkpoint], cache_dir=_cache_dir())
